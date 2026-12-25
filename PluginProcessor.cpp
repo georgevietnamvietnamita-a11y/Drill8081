@@ -35,7 +35,8 @@ void Drill808Processor::prepareToPlay (double sampleRate, int)
 {
     rate = sampleRate;
     engine.prepare (sampleRate);
-    testType = 0;
+    sequencer.stop (engine);
+    soundingKey = -1;
 }
 
 bool Drill808Processor::isBusesLayoutSupported (const BusesLayout& layouts) const
@@ -70,35 +71,30 @@ void Drill808Processor::handleMidi (const juce::MidiMessage& message)
         engine.allNotesOff();
 }
 
-// Toca las notas de los botones PROBAR
-void Drill808Processor::advanceTest()
+Pattern Drill808Processor::getPattern() const
 {
-    if (testType == 0)
-        return;
+    const juce::SpinLock::ScopedLockType guard (lock);
+    return shared;
+}
 
-    const auto at = [this] (double seconds) { return testPosition == (long) (seconds * rate); };
-
-    if (testType == 1)
-    {
-        if (at (0.0)) engine.noteOn (36, 1.0f);
-        if (at (1.2)) { engine.noteOff (36); testType = 0; }
-    }
-    else
-    {
-        if (at (0.0)) engine.noteOn (36, 1.0f);
-        if (at (0.4)) engine.noteOn (48, 1.0f);   // sube con slide
-        if (at (0.8)) engine.noteOff (48);        // baja con slide
-        if (at (1.4)) { engine.noteOff (36); testType = 0; }
-    }
-
-    ++testPosition;
+void Drill808Processor::setPattern (const Pattern& pattern)
+{
+    const juce::SpinLock::ScopedLockType guard (lock);
+    shared = pattern;
+    ++version;
 }
 
 void Drill808Processor::render (juce::AudioBuffer<float>& buffer, int start, int end)
 {
     for (int i = start; i < end; ++i)
     {
-        advanceTest();
+        if (transportRunning)
+        {
+            const double beat = blockBeat + i * beatsPerSample;
+            const double position = beat < 0.0 ? -1.0 : std::fmod (beat, playing.beats());
+            sequencer.advance (playing, position, engine);
+        }
+
         const float sample = engine.nextSample();
 
         for (int channel = 0; channel < buffer.getNumChannels(); ++channel)
@@ -112,11 +108,47 @@ void Drill808Processor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
     buffer.clear();
     updateSettings();
 
-    if (const int requested = testRequested.exchange (0))
+    if (audioVersion != version.load())
     {
-        engine.allNotesOff();
-        testType = requested;
-        testPosition = 0;
+        const juce::SpinLock::ScopedTryLockType guard (lock);
+        if (guard.isLocked())
+        {
+            playing = shared;
+            audioVersion = version.load();
+        }
+    }
+
+    // Tempo y Play de FL Studio; si FL está parado, manda el botón PLAY del plugin
+    double bpm = tempo.load(), hostBeat = 0.0;
+    bool hostPlaying = false;
+
+    if (auto* head = getPlayHead())
+        if (const auto info = head->getPosition())
+        {
+            bpm = info->getBpm().orFallback (bpm);
+            hostBeat = info->getPpqPosition().orFallback (0.0);
+            hostPlaying = info->getIsPlaying();
+        }
+
+    tempo = bpm;
+    beatsPerSample = bpm / 60.0 / rate;
+    const bool previewing = preview.load() && ! hostPlaying;
+
+    if (! previewing)
+        previewBeat = 0.0;
+
+    blockBeat = hostPlaying ? hostBeat : previewBeat;
+    transportRunning = hostPlaying || previewing;
+
+    if (! transportRunning)
+        sequencer.stop (engine);
+
+    // Teclas del piano roll
+    if (const int key = keyNote.load(); key != soundingKey)
+    {
+        if (soundingKey >= 0) engine.noteOff (soundingKey);
+        if (key >= 0)         engine.noteOn (key, 1.0f);
+        soundingKey = key;
     }
 
     // Cada nota MIDI empieza en el momento exacto dentro del bloque
@@ -129,19 +161,57 @@ void Drill808Processor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
         position = eventPosition;
     }
     render (buffer, position, buffer.getNumSamples());
+
+    if (previewing)
+        previewBeat += buffer.getNumSamples() * beatsPerSample;
+
+    playPosition = transportRunning && blockBeat >= 0.0 ? std::fmod (blockBeat, playing.beats()) : -1.0;
 }
 
 void Drill808Processor::getStateInformation (juce::MemoryBlock& data)
 {
-    if (auto xml = parameters.copyState().createXml())
-        copyXmlToBinary (*xml, data);
+    auto xml = parameters.copyState().createXml();
+    if (xml == nullptr)
+        return;
+
+    const auto pattern = getPattern();
+    auto* list = xml->createNewChildElement ("PATTERN");
+    list->setAttribute ("bars", pattern.bars);
+
+    for (int i = 0; i < pattern.count; ++i)
+    {
+        const auto& n = pattern.notes[(size_t) i];
+        auto* item = list->createNewChildElement ("NOTE");
+        item->setAttribute ("pitch", n.pitch);
+        item->setAttribute ("start", n.start);
+        item->setAttribute ("length", n.length);
+    }
+
+    copyXmlToBinary (*xml, data);
 }
 
 void Drill808Processor::setStateInformation (const void* data, int size)
 {
-    if (auto xml = getXmlFromBinary (data, size))
-        if (xml->hasTagName (parameters.state.getType()))
-            parameters.replaceState (juce::ValueTree::fromXml (*xml));
+    auto xml = getXmlFromBinary (data, size);
+    if (xml == nullptr || ! xml->hasTagName (parameters.state.getType()))
+        return;
+
+    if (auto* list = xml->getChildByName ("PATTERN"))
+    {
+        Pattern pattern;
+        pattern.nextId = getPattern().nextId;
+        pattern.bars = juce::jlimit (1, 8, list->getIntAttribute ("bars", 4));
+
+        for (auto* item : list->getChildIterator())
+            pattern.add (juce::jlimit (0, 127, item->getIntAttribute ("pitch", 36)),
+                         item->getDoubleAttribute ("start"),
+                         item->getDoubleAttribute ("length", 0.5));
+
+        setPattern (pattern);
+        xml->removeChildElement (list, true);
+    }
+
+    parameters.replaceState (juce::ValueTree::fromXml (*xml));
 }
 
 juce::AudioProcessorEditor* Drill808Processor::createEditor()

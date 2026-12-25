@@ -15,6 +15,11 @@ RedKnobs::RedKnobs()
     setColour (juce::Label::textColourId, juce::Colours::white);
     setColour (juce::TextButton::buttonColourId, red);
     setColour (juce::TextButton::textColourOffId, juce::Colours::white);
+    setColour (juce::ComboBox::backgroundColourId, juce::Colour (0xff160d0f));
+    setColour (juce::ComboBox::outlineColourId, red.withAlpha (0.6f));
+    setColour (juce::ComboBox::arrowColourId, red);
+    setColour (juce::PopupMenu::backgroundColourId, juce::Colour (0xff160d0f));
+    setColour (juce::PopupMenu::highlightedBackgroundColourId, red);
 }
 
 void RedKnobs::drawRotarySlider (juce::Graphics& g, int x, int y, int width, int height,
@@ -45,14 +50,14 @@ void RedKnobs::drawRotarySlider (juce::Graphics& g, int x, int y, int width, int
 }
 
 Drill808Editor::Drill808Editor (Drill808Processor& p)
-    : AudioProcessorEditor (p)
+    : AudioProcessorEditor (p), drill (p), roll (p)
 {
     setLookAndFeel (&look);
 
     for (size_t i = 0; i < (size_t) numKnobs; ++i)
     {
         knobs[i].setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
-        knobs[i].setTextBoxStyle (juce::Slider::TextBoxBelow, false, 90, 22);
+        knobs[i].setTextBoxStyle (juce::Slider::TextBoxBelow, false, 90, 18);
         addAndMakeVisible (knobs[i]);
 
         labels[i].setText (names[i], juce::dontSendNotification);
@@ -65,51 +70,75 @@ Drill808Editor::Drill808Editor (Drill808Processor& p)
         knobs[i].updateText();
     }
 
-    noteButton.onClick  = [&p] { p.triggerTest (1); };
-    slideButton.onClick = [&p] { p.triggerTest (2); };
-    addAndMakeVisible (noteButton);
-    addAndMakeVisible (slideButton);
+    playButton.onClick  = [this] { drill.setPreview (! drill.isPreviewing()); };
+    clearButton.onClick = [this] { roll.clear(); };
 
-    setSize (1009, 568);
+    snapBox.addItemList ({ "1/8", "1/16", "1/32", "1/8 tresillo" }, 1);
+    snapBox.onChange = [this]
+    {
+        const double values[] { 0.5, 0.25, 0.125, 1.0 / 3.0 };
+        roll.setSnap (values[juce::jlimit (0, 3, snapBox.getSelectedItemIndex())]);
+    };
+    snapBox.setSelectedItemIndex (1);
+
+    for (int bars : { 1, 2, 4, 8 })
+        barsBox.addItem (juce::String (bars) + (bars == 1 ? " bar" : " bars"), bars);
+    barsBox.setSelectedId (p.getPattern().bars, juce::dontSendNotification);
+    barsBox.onChange = [this] { roll.setBars (barsBox.getSelectedId()); };
+
+    for (auto* c : std::initializer_list<juce::Component*> { &playButton, &clearButton, &snapBox, &barsBox, &roll })
+        addAndMakeVisible (c);
+
+    setSize (1100, 660);
+    startTimerHz (30);
 }
 
 Drill808Editor::~Drill808Editor()
 {
+    drill.setKeyNote (-1);
     setLookAndFeel (nullptr);
+}
+
+void Drill808Editor::timerCallback()
+{
+    playButton.setButtonText (drill.isPreviewing() ? "STOP" : "PLAY");
+    barsBox.setSelectedId (roll.refresh(), juce::dontSendNotification);
 }
 
 void Drill808Editor::paint (juce::Graphics& g)
 {
     g.fillAll (background);
     g.setColour (red);
-    g.drawRoundedRectangle (getLocalBounds().toFloat().reduced (8.0f), 8.0f, 1.5f);
-    g.drawRoundedRectangle (24.0f, 190.0f, (float) getWidth() - 48.0f, 210.0f, 8.0f, 1.0f);
+    g.drawRoundedRectangle (getLocalBounds().toFloat().reduced (6.0f), 8.0f, 1.5f);
 
-    g.setFont (juce::Font (juce::FontOptions (72.0f, juce::Font::bold | juce::Font::italic)));
-    g.drawText ("Drill808", 40, 40, 500, 80, juce::Justification::left);
-    g.setFont (juce::Font (juce::FontOptions (20.0f, juce::Font::bold)));
-    g.drawText ("808 SOUND ENGINE", 44, 202, 300, 24, juce::Justification::left);
+    g.setFont (juce::Font (juce::FontOptions (54.0f, juce::Font::bold | juce::Font::italic)));
+    g.drawText ("Drill808", 24, 14, 320, 58, juce::Justification::left);
+    g.setFont (juce::Font (juce::FontOptions (34.0f, juce::Font::italic)));
+    g.drawText ("y1had", getWidth() - 180, 24, 150, 40, juce::Justification::right);
 
     g.setColour (juce::Colours::lightgrey);
-    g.setFont (juce::Font (juce::FontOptions (18.0f)));
-    g.drawText ("P A T T E R N   G E N E R A T O R", 48, 122, 500, 24, juce::Justification::left);
-
-    g.setColour (red);
-    g.setFont (juce::Font (juce::FontOptions (36.0f, juce::Font::italic)));
-    g.drawText ("y1had", getWidth() - 200, 40, 160, 44, juce::Justification::right);
+    g.setFont (juce::Font (juce::FontOptions (13.0f)));
+    g.drawText ("P A T T E R N   G E N E R A T O R", 30, 70, 320, 18, juce::Justification::left);
+    g.drawText (juce::String::fromUTF8 ("Clic: crear o mover  \xc2\xb7  Borde derecho: alargar  \xc2\xb7  "
+                                        "Clic derecho: borrar  \xc2\xb7  Rueda: subir o bajar  \xc2\xb7  "
+                                        "Montar una nota sobre la siguiente: slide"),
+                16, getHeight() - 30, getWidth() - 32, 20, juce::Justification::centred);
 }
 
 void Drill808Editor::resized()
 {
-    const int width = (getWidth() - 64) / numKnobs;
+    const int width = (getWidth() - 32) / numKnobs;
 
     for (int i = 0; i < numKnobs; ++i)
     {
         const auto k = (size_t) i;
-        labels[k].setBounds (32 + i * width, 240, width, 22);
-        knobs[k].setBounds (32 + i * width, 262, width, 120);
+        labels[k].setBounds (16 + i * width, 94, width, 18);
+        knobs[k].setBounds (16 + i * width, 112, width, 90);
     }
 
-    noteButton.setBounds (getWidth() / 2 - 250, 440, 240, 60);
-    slideButton.setBounds (getWidth() / 2 + 10, 440, 240, 60);
+    playButton.setBounds (16, 212, 110, 32);
+    clearButton.setBounds (136, 212, 110, 32);
+    snapBox.setBounds (getWidth() - 286, 212, 140, 32);
+    barsBox.setBounds (getWidth() - 136, 212, 120, 32);
+    roll.setBounds (16, 252, getWidth() - 32, getHeight() - 288);
 }

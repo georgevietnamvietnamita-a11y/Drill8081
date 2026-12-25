@@ -1,7 +1,7 @@
 #pragma once
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <atomic>
-#include "Engine808.h"
+#include "Sequencer.h"
 
 // El "cerebro" del plugin: aquí se genera el sonido.
 class Drill808Processor : public juce::AudioProcessor
@@ -33,8 +33,15 @@ public:
     void getStateInformation (juce::MemoryBlock&) override;
     void setStateInformation (const void*, int) override;
 
-    // Botones PROBAR: 1 = una nota, 2 = slide
-    void triggerTest (int type)                            { testRequested = type; }
+    // Lo que usa la ventana
+    Pattern getPattern() const;
+    void setPattern (const Pattern&);
+    int getPatternVersion() const                          { return version.load(); }
+    void setPreview (bool shouldPlay)                      { preview = shouldPlay; }
+    bool isPreviewing() const                              { return preview.load(); }
+    void setKeyNote (int note)                             { keyNote = note; }   // -1 = ninguna
+    double getPlayPosition() const                         { return playPosition.load(); }
+    double getTempo() const                                { return tempo.load(); }
 
     juce::AudioProcessorValueTreeState parameters;
 
@@ -43,13 +50,21 @@ private:
     void updateSettings();
     void handleMidi (const juce::MidiMessage&);
     void render (juce::AudioBuffer<float>&, int start, int end);
-    void advanceTest();
 
     Engine808 engine;
-    std::atomic<int> testRequested { 0 };
+    Sequencer sequencer;
     double rate = 44100.0;
-    int testType = 0;
-    long testPosition = 0;
+
+    // La ventana edita "shared"; el audio trabaja con su propia copia
+    mutable juce::SpinLock lock;
+    Pattern shared = Pattern::demo(), playing = shared;
+    std::atomic<int> version { 1 }, keyNote { -1 };
+    int audioVersion = 1, soundingKey = -1;
+
+    std::atomic<bool> preview { false };
+    std::atomic<double> playPosition { -1.0 }, tempo { 120.0 };
+    bool transportRunning = false;
+    double blockBeat = 0.0, previewBeat = 0.0, beatsPerSample = 0.0;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (Drill808Processor)
 };
